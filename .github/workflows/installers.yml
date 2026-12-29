@@ -118,6 +118,12 @@ jobs:
           mkdir last && for f in ${{ matrix.files }}; do gh release download "$last" --repo "$GITHUB_REPOSITORY" --dir last --pattern "*-$f"; done
           ls -la last dist
 
+      - name: Safari takes automation
+        if: runner.os == 'macOS'
+        run: |
+          /usr/bin/safaridriver --version
+          sudo /usr/bin/safaridriver --enable
+
       - name: Install, update, open, print, take away
         shell: bash
         run: |
@@ -263,6 +269,10 @@ jobs:
           say(installed() == [VERSION], f"{VERSION} alone is installed ({installed()})")
           start(VERSION)
 
+          # ── every page of it in real Safari (safari.py), where asked
+          if os.environ.get("SAFARI"):
+              say(subprocess.run([sys.executable, os.environ["SAFARI"], os.environ["PICTURES"]], timeout=3600).returncode == 0, "the walk in Safari")
+
           # ── a client run in it, and the brief printed
           code, said = ask("/api/client", CLIENT)
           say(code == 202, f"a client runs ({code} {said[:300] if code != 202 else ''})")
@@ -301,12 +311,340 @@ jobs:
               shutil.rmtree(APP)
           say(mine() == held and os.path.isdir(os.path.join(HOME, ".alm")), "the saved client and the .alm folder are left as they were")
           PY
-          mkdir libraries
+          cat > safari.py <<'SAFARI'
+          """The installed copy in real Safari, by safaridriver's plain WebDriver calls: a made-up household run, saved, opened again
+          from its file, every page and question read, the boxes refusing letters, the brief, the pack and the other pages. Usage:
+          safari.py <folder for the pictures>, with the copy running. The start's key and its tickets are never printed."""
+          import base64, glob, json, os, re, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
+
+          SHOTS, HOME = sys.argv[1], os.path.expanduser("~")
+          SAFARI = "WEBKITGTK" not in os.environ           # the same walk in Safari's Linux relative, to try it out
+          DOWNLOADS = os.path.join(HOME, "Downloads")
+          OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+          os.makedirs(SHOTS, exist_ok=True)
+          os.makedirs(DOWNLOADS, exist_ok=True)
+          failed, shots = 0, 0
+          with open(os.path.join(HOME, ".alm", "running.json"), encoding="utf-8") as fh:
+              ON = json.load(fh)
+          BASE = f"http://127.0.0.1:{ON['port']}"
+
+
+          def say(ok, what):
+              global failed
+              failed += not ok
+              print(("ok    " if ok else "FAIL  ") + what, flush=True)
+
+
+          def ticket():
+              r = urllib.request.Request(f"{BASE}/api/ticket", data=b"", headers={"x-alm-key": ON["key"]})
+              return json.load(OPEN(r, timeout=30))["ticket"]
+
+
+          class Browser:
+              def __init__(self):
+                  with socket.socket() as s:
+                      s.bind(("127.0.0.1", 0))
+                      port = s.getsockname()[1]
+                  if SAFARI:
+                      self.driver = subprocess.Popen(["safaridriver", "-p", str(port)])
+                      want = {"browserName": "safari"}
+                  else:
+                      self.driver = subprocess.Popen(["WebKitWebDriver", f"--port={port}"], stderr=subprocess.DEVNULL)
+                      want = {"webkitgtk:browserOptions": {"binary": os.environ["WEBKITGTK"], "args": ["--automation"]}}
+                  self.base = f"http://127.0.0.1:{port}"
+                  for _ in range(100):
+                      try:
+                          socket.create_connection(("127.0.0.1", port), 1).close()
+                          break
+                      except OSError:
+                          time.sleep(.2)
+                  got = self.call("POST", "/session", {"capabilities": {"alwaysMatch": want}})
+                  self.base += f"/session/{got['sessionId']}"
+                  self.what = f"{got['capabilities'].get('browserName')} {got['capabilities'].get('browserVersion')}"
+                  self.call("POST", "/timeouts", {"script": 60000, "pageLoad": 300000})
+
+              def call(self, how, path, body=None):
+                  r = urllib.request.Request(self.base + path, method=how, data=None if body is None else json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                  try:
+                      return json.load(OPEN(r, timeout=330))["value"]
+                  except urllib.error.HTTPError as exc:
+                      said = json.loads(exc.read() or b"{}").get("value", {})
+                      raise RuntimeError(f"{path}: {said.get('error')} {re.sub(r'key=[^&# ]+', 'key=...', str(said.get('message')))[:200]}") from None
+
+              def js(self, text, *args):
+                  return self.call("POST", "/execute/sync", {"script": text, "args": list(args)})
+
+              def until(self, test, seconds, what, *args):
+                  end = time.time() + seconds
+                  while time.time() < end:
+                      got = self.js(f"return {test}", *args)
+                      if got:
+                          return got
+                      time.sleep(.4)
+                  raise RuntimeError(f"{what}: not within {seconds} seconds")
+
+              def go(self, path):
+                  self.call("POST", "/url", {"url": "about:blank"})
+                  self.call("POST", "/url", {"url": BASE + path})
+                  self.listen()
+
+              def listen(self):
+                  """What goes wrong on the page from here on, and the last file it made; what went wrong as it loaded is not seen."""
+                  self.js("""if (window.__bad) return; window.__bad = []; window.__prints = 0;
+                    addEventListener('error', function (e) { if (e.message) __bad.push('page error: ' + e.message); });
+                    addEventListener('unhandledrejection', function (e) { __bad.push('page error: ' + e.reason); });
+                    document.addEventListener('securitypolicyviolation', function (e) { __bad.push('policy violation: ' + e.violatedDirective); });
+                    var ce = console.error; console.error = function () { __bad.push('console error: ' + [].join.call(arguments, ' ')); ce.apply(console, arguments); };
+                    window.print = function () { __prints++; };
+                    var B = Blob; window.Blob = function (parts, how) { if (how && /json/.test(how.type)) window.__file = parts.join(''); return new B(parts, how); }; window.Blob.prototype = B.prototype;""")
+
+              def settle(self, seconds=20):
+                  """Still: no change to the page for half a second, and nothing on it still moving."""
+                  self.listen()                            # the address a ticket is swapped at goes on to another page
+                  self.js("""window.__at = Date.now(); if (!window.__mo) { window.__mo = new MutationObserver(function () { window.__at = Date.now(); });
+                    __mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true }); }""")
+                  end = time.time() + seconds
+                  while time.time() < end and not self.js("""return Date.now() - window.__at > 500 && !document.getAnimations().some(function (a) {
+                        return a.playState === 'running' && a.effect.getComputedTiming().iterations !== Infinity; })"""):
+                      time.sleep(.15)
+
+              def find(self, css):
+                  return list(self.call("POST", "/element", {"using": "css selector", "value": css}).values())[0]
+
+              def keys(self, css, text):
+                  self.call("POST", f"/element/{self.find(css)}/value", {"text": text})
+
+              def hover(self, x, y):
+                  self.call("POST", "/actions", {"actions": [{"type": "pointer", "id": "m", "parameters": {"pointerType": "mouse"}, "actions": [
+                      {"type": "pointerMove", "duration": 0, "x": round(x), "y": round(y)}, {"type": "pointerMove", "duration": 60, "x": round(x) + 1, "y": round(y)}]}]})
+
+              def press(self, words, among="button, a.btn, summary"):
+                  """The first shown of these saying the words, pressed by the page."""
+                  return self.js("""var r = new RegExp(arguments[0]); var e = [].filter.call(document.querySelectorAll(arguments[1]), function (x) {
+                    return x.getClientRects().length && r.test(x.textContent.trim()); })[0]; if (e) e.click(); return !!e;""", words, among)
+
+              def shot(self, name):
+                  global shots
+                  shots += 1
+                  with open(os.path.join(SHOTS, f"{shots:03d}-{re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')[:60]}.png"), "wb") as fh:
+                      fh.write(base64.b64decode(self.call("GET", "/screenshot")))
+
+
+          # in the page: what a reader would see broken
+          LOOK = r"""var out = (window.__bad || []).splice(0), bad = /\b(NaN|undefined|Infinity)\b/, charts = 0;
+          document.querySelectorAll('svg').forEach(function (s) {
+            if (!s.getClientRects().length || s.closest('button, .qmark, .es-pop, .rail, header') || s.parentElement.closest('svg')) return;
+            var r = s.getBoundingClientRect(), n = 'chart in ' + String(s.parentElement.className || s.parentElement.tagName).slice(0, 50); charts++;
+            if (r.width < 1 || r.height < 1) out.push(n + ' has no size');
+            [s].concat([].slice.call(s.querySelectorAll('*'))).some(function (e) { return [].some.call(e.attributes, function (a) {
+              if (bad.test(a.value)) { out.push(n + ' has ' + a.name + '=' + a.value.slice(0, 40)); return true; } }); }); });
+          var w = (document.body.innerText || '').match(/.{0,30}\b(NaN|undefined|Infinity)\b.{0,20}/g); if (w) out.push('shown: ' + w.slice(0, 3).join(' | '));
+          return { bad: out, charts: charts, words: (document.body.innerText || '').trim().length };"""
+
+
+          def look(b, name):
+              r = b.js(LOOK)
+              b.shot(name)
+              say(not r["bad"] and r["words"] > 40, f"{name}: {r['charts']} drawn" + (f"; {'; '.join(r['bad'][:4])}" if r["bad"] else "" if r["words"] > 40 else "; nothing on the page"))
+
+
+          CHART = "[].filter.call(document.querySelectorAll('.view .chart-wrap, .story-overview .chart-wrap'), function (x) { return x.getClientRects().length; })"
+
+
+          def cards(b, name):
+              """A year on each chart pointed at: its card is up and says something."""
+              kinds = 0
+              for i in range(b.js(f"return {CHART}.length")):
+                  b.js(f"{CHART}[arguments[0]].scrollIntoView({{ block: 'center', behavior: 'instant' }})", i)
+                  time.sleep(.3)
+                  spots = b.js(f"""var e = {CHART}[arguments[0]], hs = [].map.call(e.querySelectorAll('.hit'), function (h) {{ return h.getBoundingClientRect(); }}).filter(function (r) {{ return r.width > 0; }}), r = e.getBoundingClientRect();
+                    var out = hs.length ? [hs[hs.length >> 1]] : []; return out.concat([r]).map(function (q) {{ return [q.left + q.width * .6, q.top + q.height * .5]; }});""", i)
+                  got = ""
+                  for x, y in spots:
+                      b.hover(x, y)
+                      time.sleep(.35)
+                      got = b.js(f"""var e = {CHART}[arguments[0]]; var t = [].filter.call((e.parentElement || e).querySelectorAll('.chart-tip'), function (x) {{ return getComputedStyle(x).display !== 'none' && x.innerText.trim(); }})[0];
+                        return t ? t.innerText.replace(/\\s+/g, ' ') : '';""", i)
+                      if got:
+                          break
+                  say(bool(got) and not re.search(r"\b(NaN|undefined|Infinity)\b", got), f"{name}: chart {i + 1}'s card{'' if got else ' never came'} ({got[:70]})")
+                  kinds += bool(got)
+                  b.hover(3, 3)
+              return kinds
+
+
+          def files():
+              return set(glob.glob(os.path.join(DOWNLOADS, "*.json")))
+
+
+          def main():
+              b = Browser()
+              try:
+                  print(f"      {b.what}, in a window of its own")
+                  b.call("POST", "/window/rect", {"width": 1440, "height": 900})
+                  b.go(f"/?key={ticket()}")
+                  b.until("document.querySelector('.form-head select') && !document.querySelector('.boot')", 120, "the form")
+                  b.settle()
+                  look(b, "the form, blank")
+
+                  # ── a household of the program's own, saved to a file
+                  b.js("""var s = document.querySelector('.form-head select'); s.value = 'persona:maeve';
+                    s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true }));""")
+                  b.until("(document.querySelector('#cf_name') || {}).value", 60, "the example household in the form")
+                  b.settle()
+                  name, before = b.js("return document.querySelector('#cf_name').value"), files()
+                  note = lambda: b.js("return document.body.innerText.replace(/Not saved yet|Save this client/g, '')")
+                  b.js("document.querySelector('[data-file=save]').click()")
+                  time.sleep(1.5)
+                  look(b, "Save this client, its passphrase asked")
+                  say(b.press("^Cancel$"), "Save cancelled")
+                  time.sleep(2)
+                  say(files() == before and not b.js("return window.__file || ''") and not re.search(r"\b(Saved|Sent)\b", note()), "a cancelled save leaves no file and is not called saved")
+                  b.js("document.querySelector('[data-file=save]').click()")
+                  time.sleep(1.5)
+                  say(b.press("^Save without one$"), "Save this client pressed")
+                  text = b.until("window.__file", 30, "the file the page made")
+                  said = note()
+                  say("Sent " in said and "Saved " not in said, f"the page says it was sent, not that it is saved ({' '.join(re.findall(r'Sent .*?downloads', said))[:120]})")
+                  end = time.time() + 30
+                  while time.time() < end and not files() - before:
+                      time.sleep(1)
+                  new = files() - before
+                  if new:
+                      with open(max(new, key=os.path.getmtime), encoding="utf-8") as fh:
+                          say(json.load(fh)["values"]["name"] == name, "the file is in Downloads and holds the client")
+                  elif SAFARI:
+                      say(False, "NO FILE CAME TO DOWNLOADS: Safari under automation did not save it, or saving is broken; see the picture")
+                      b.shot("after Save, no file")
+                  else:
+                      print("      not checked here: this browser keeps no Downloads")
+
+                  # ── letters in a year, an age and a percentage
+                  for what, css in (("a year", "#cf_birth_year"), ("an age", "#cf_retirement_age"), ("a percentage", "input[id^=cf_pct__]:not([type=range])")):
+                      for i in range(b.js("return document.querySelectorAll('.form-nav .fn-item').length")):          # the form shows one section at a time
+                          at = b.js("""var e = document.querySelector(arguments[0]); if (!e) return null; for (var d = e.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;
+                            if (!e.getClientRects().length) return null; e.scrollIntoView({ block: 'center', behavior: 'instant' }); return '#' + CSS.escape(e.id);""", css)
+                          if at:
+                              break
+                          b.js("document.querySelectorAll('.form-nav .fn-item')[arguments[0]].click()", i)
+                          b.settle()
+                      css = at
+                      if not css:
+                          say(False, f"letters in {what}: its box is not on the form")
+                          continue
+                      was = b.js("var e = document.querySelector(arguments[0]); e.focus(); e.select(); return e.value", css)
+                      b.keys(css, "abc")
+                      b.js("document.querySelector(arguments[0]).blur()", css)
+                      time.sleep(.6)
+                      r = b.js("""var e = document.querySelector(arguments[0]), f = e.closest('.fld, .field, .cf-field, label, .ff') || e.parentElement.parentElement;
+                        return { value: e.value, taken: !!(e.validity && e.validity.badInput) || /[a-z]/i.test(e.value), said: /Not a number/.test((f.parentElement || f).innerText) };""", css)
+                      say(r["said"] if r["taken"] else not re.search("[a-z]", r["value"], re.I), f"letters in {what}: {'taken by the browser and refused beside the box' if r['said'] else 'never taken' if not r['taken'] else 'TAKEN AND NOT REFUSED'}")
+                      b.shot(f"letters in {what}")
+
+                  # ── opened again from its file, and run
+                  path = os.path.abspath("opened.alm.json")
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(text)
+                  b.go("/")
+                  b.until("document.querySelector('.form-head select') && !document.querySelector('.boot')", 120, "the form again")
+                  b.settle()
+                  b.keys("input[type=file]", path)
+                  time.sleep(2)
+                  if not b.js("return (document.querySelector('#cf_name') || {}).value === arguments[0]", name):
+                      b.press("^(Open|Replace|Open it|Open without saving)")
+                  b.until("(document.querySelector('#cf_name') || {}).value === arguments[0]", 60, "the client opened from its file", name)
+                  say(True, f"the saved file opens ({name})")
+                  b.js("document.querySelector('.form-head .btn-primary').click()")
+                  b.until("document.querySelector('.rail-nav') && document.querySelector('.pg-fig') && document.querySelector('.try-btn') && !document.querySelector('.try-pending, .boot')", 1500, "the plan worked out")
+                  b.settle()
+
+                  # ── every page and question of the menu
+                  rows = "document.querySelectorAll('.rail-nav .rail-row > button:first-child')"
+                  charts = 0
+                  for i in range(b.js(f"return {rows}.length")):
+                      topic = b.js(f"var x = {rows}[arguments[0]]; x.click(); return x.textContent.trim()", i)
+                      b.settle()
+                      parts = b.js("return [].map.call(document.querySelectorAll('.rail-item.open .rail-qs button[data-q]'), function (x) { return [x.dataset.q, x.textContent.trim()]; })")
+                      for q, words in parts or [[None, ""]]:
+                          if q:
+                              b.js("document.querySelector('.rail-item.open .rail-qs button[data-q=\"' + arguments[0] + '\"]').click()", q)
+                              b.settle()
+                          at = f"{topic}, {words}" if words else topic
+                          look(b, at)
+                          charts += cards(b, at)
+                  say(charts > 5, f"{charts} charts gave their card")
+                  b.js("location.hash = 'page=overview'")
+                  b.settle()
+                  look(b, "the glance card")
+
+                  # ── a change tried once, and put back
+                  figures = "[].map.call(document.querySelectorAll('.story-overview .pg-fig .pg-v'), function (x) { return x.innerText.trim(); }).join(' ').replace(/[^0-9A-Za-z€%.]+/g, ' ')"
+                  plan = b.js(f"return {figures}")
+                  b.js("document.querySelector('.try-btn').click()")
+                  b.settle()
+                  say(b.press("^2 years later$", ".lp-try"), "Try a change opens, retire 2 years later pressed")
+                  b.until("/Every page shows your change/.test(document.body.innerText)", 300, "Every page shows your change")
+                  b.settle()
+                  look(b, "Try a change, retired 2 years later")
+                  tried = b.until(f"{figures} !== arguments[0] && {figures}", 60, "the glance card's figures changing", plan)
+                  say(True, f"the glance card moves with it ({plan[:40]} to {tried[:40]})")
+                  say(b.press("^Back to your plan"), "Back to your plan pressed")
+                  b.until(f"{figures} === arguments[0]", 60, "the plan's own figures coming back", plan)
+                  say(True, "the plan's own figures are back")
+                  b.js("var x = document.querySelector('.tp-x'); if (x) x.click()")
+                  b.settle()
+                  b.js("document.querySelector('.rail-tools').click()")
+                  b.settle()
+                  look(b, "Tools")
+
+                  # ── the pages of their own
+                  for name, path, ready in (("the brief", "/brief", "document.body.dataset.ready === '1'"), ("the pack", "/pack", "/Print or save as PDF/.test(document.body.innerText)"),
+                                            ("the fact-find", "/factfind?review=1", "document.readyState === 'complete'"), ("the firm's assumptions", "/firm", "document.readyState === 'complete'"),
+                                            ("the firm's details", "/adviser", "document.readyState === 'complete'"), ("connect an AI", "/connect", "document.readyState === 'complete'"),
+                                            ("the first 20 minutes", "/start", "document.readyState === 'complete'")):
+                      b.go(path)
+                      b.until(ready, 900, name)
+                      b.settle()
+                      look(b, name)
+                      if name in ("the brief", "the pack"):
+                          b.press("^Print")
+                          time.sleep(1)
+                          say(b.js("return window.__prints") == 1, f"{name}: Print asks Safari to print, once")
+              except RuntimeError as exc:
+                  say(False, str(exc))
+                  try:
+                      b.shot("where it stopped")
+                  except (RuntimeError, OSError):
+                      pass
+              finally:
+                  try:
+                      b.call("DELETE", "")                      # its window closed with it
+                  except (RuntimeError, OSError):
+                      pass
+                  b.driver.terminate()
+              print(f"{shots} pictures; {failed} failed")
+              return 1 if failed else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          SAFARI
+          mkdir libraries pictures
           for f in ${{ matrix.files }}; do
             echo "== $f"
             mkdir "run-$f"
-            (cd "run-$f" && LIBRARIES="../libraries/$f.txt" python ../check.py ../last/*-"$f" ../dist/*-"$f")
+            safari=""; if [ "$f" = arm64.dmg ]; then safari="$PWD/safari.py"; fi
+            (cd "run-$f" && SAFARI="$safari" PICTURES="$PWD/../pictures" LIBRARIES="../libraries/$f.txt" python ../check.py ../last/*-"$f" ../dist/*-"$f")
           done
+
+      # kept from a failed run too: made-up people only
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'macOS'
+        with:
+          name: pictures-safari
+          if-no-files-found: ignore
+          path: pictures/*.png
 
       - uses: actions/upload-artifact@v4
         with:
@@ -330,6 +668,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "[il][ni]*"
           merge-multiple: true
 
       - name: Publish the release
