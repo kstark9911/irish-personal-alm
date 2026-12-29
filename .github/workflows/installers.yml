@@ -26,72 +26,12 @@ env:
   VERSION: ${{ inputs.version || github.event.client_payload.version }}
 
 jobs:
-  installers:
-    name: installer ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2022, target: windows-x86_64, platform: "win_amd64.whl" }
-          - { os: macos-15, target: macos-arm64, platform: "macosx_*_arm64.whl" }
-          # the Intel Mac app is staged on Apple silicon, its dependencies fetched for an Intel Mac
-          - { os: macos-15, target: macos-x86_64, platform: "macosx_*_x86_64.whl" }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: build-inputs
-          path: handover
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: The builds and the installer scripts
-        shell: bash
-        run: |
-          case "$VERSION" in v[0-9]*) ;; *) echo "::error::no version to build ($VERSION): give one like v3.0.0"; exit 1;; esac
-          test -d "handover/$VERSION" || { echo "::error::build-inputs has no folder $VERSION"; exit 1; }
-          tar -xzf "handover/$VERSION/installers.tar.gz"
-          ls -la "handover/$VERSION" installers
-
-      - name: Inno Setup
-        if: runner.os == 'Windows'
-        run: choco install innosetup --no-progress -y
-
-      - name: Build the installer
-        shell: bash
-        run: |
-          # the wheel for the Python the installers carry, as the handed runtime.py names it
-          tag=$(python -c "import sys; sys.path.insert(0, 'installers'); import runtime; print(runtime.CPYTHON_TAG)")
-          set -- handover/$VERSION/*-$tag-*${{ matrix.platform }}
-          if [ $# -ne 1 ] || [ ! -f "$1" ]; then echo "::error::want one wheel for ${{ matrix.target }}, found: $*"; exit 1; fi
-          python installers/build_app.py --wheel "$1" --target ${{ matrix.target }} --out build/installers
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-${{ matrix.target }}
-          if-no-files-found: error
-          path: |
-            build/installers/*.exe
-            build/installers/*.dmg
-
-  # EACH INSTALLER AS A PERSON MEETS IT, before anything is published: the last release installed and running, this one
-  # put in its place, opened, a client run and the brief printed, then taken away with the person's own files left.
-  # The Intel Mac app runs on Apple silicon through Rosetta. No secret is given to it and the start's key is not printed.
-  check:
-    name: check ${{ matrix.system }}
-    needs: installers
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  # A SHORT TRIAL OF THE SAFARI WALK ALONE, on this branch only: the built wheel, no installers
+  safari-trial:
+    runs-on: macos-15
+    timeout-minutes: 40
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2022, system: windows, files: "Setup.exe" }
-          - { os: macos-15, system: mac, files: "arm64.dmg x86_64.dmg" }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,210 +39,9 @@ jobs:
           path: handover
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: The last release's installers
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          last=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          [ "$last" != "$VERSION" ] || { echo "::error::$VERSION is already published"; exit 1; }
-          mkdir last && for f in ${{ matrix.files }}; do gh release download "$last" --repo "$GITHUB_REPOSITORY" --dir last --pattern "*-$f"; done
-          ls -la last dist
-
-      # each script in a step of its own: GitHub takes no more than 21,000 characters in one that holds an expression
-      - name: The check
-        shell: bash
-        run: |
-          cat > check.py <<'PY'
-          """The installers as a person meets them: the last release installed and running, this one put in its place, opened,
-          a client run and the brief printed, then taken away with the person's own files left. Usage: check.py <old> <new>,
-          two Setup.exe or two .dmg. The start's key is never printed."""
-          import glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
-
-          OLD, NEW = sys.argv[1:3]
-          SLUG = os.environ["SLUG"]
-          WIN, HOME = os.name == "nt", os.path.expanduser("~")
-          VERSION, BEFORE = (re.search(r"-(\d+(?:\.\d+)+)-", os.path.basename(p)).group(1) for p in (NEW, OLD))
-          APP = os.path.join(os.environ["LOCALAPPDATA"], "Programs", SLUG) if WIN else os.environ.get("APP", f"/Applications/{SLUG}.app")
-          INSIDE = APP if WIN else os.path.join(APP, "Contents", "Resources")
-          RUNNING = os.path.join(HOME, ".alm", "running.json")
-          CLIENT = {"name": "Test Client", "birth_month": "1", "birth_year": "1980"}
-
-
-          def say(ok, what):
-              print(("ok    " if ok else "FAIL  ") + what, flush=True)
-              if not ok:
-                  sys.exit(1)
-
-
-          def until(test, seconds, what):
-              end = time.time() + seconds
-              while time.time() < end:
-                  try:
-                      got = test()
-                      if got:
-                          return got
-                  except (OSError, ValueError, KeyError):
-                      pass
-                  time.sleep(1)
-              say(False, f"{what}: not within {seconds} seconds")
-
-
-          def ask(path, form=None, post=False):
-              with open(RUNNING, encoding="utf-8") as fh:
-                  on = json.load(fh)
-              body = urllib.parse.urlencode(form).encode() if form else b"" if post else None
-              req = urllib.request.Request(f"http://127.0.0.1:{on['port']}{path}", data=body, headers={"x-alm-key": on["key"]})
-              try:
-                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
-                      return r.status, r.read()
-              except urllib.error.HTTPError as exc:
-                  return exc.code, exc.read()
-
-
-          def installed():
-              return sorted(os.path.basename(d)[len("irish_alm_engine-"):-len(".dist-info")] for lib in ("Lib", "lib/python3*")
-                            for d in glob.glob(os.path.join(INSIDE, "python", lib, "site-packages", "irish_alm_engine-*.dist-info"))
-                            if WIN == (lib == "Lib"))
-
-
-          def setup(exe):
-              return subprocess.run([exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=setup.log"], timeout=900).returncode
-
-
-          def put(package):
-              """The app copied out of its disk image over whatever is there, as a drag into Applications replaces it."""
-              if not package.endswith(".dmg"):
-                  shutil.rmtree(APP, ignore_errors=True)
-                  shutil.copytree(package, APP, symlinks=True)
-                  return
-              at = os.path.abspath("mounted")
-              subprocess.run(["hdiutil", "attach", package, "-nobrowse", "-readonly", "-mountpoint", at], check=True, stdout=subprocess.DEVNULL)
-              try:
-                  shutil.rmtree(APP, ignore_errors=True)
-                  subprocess.run(["ditto", os.path.join(at, f"{SLUG}.app"), APP], check=True)
-              finally:
-                  subprocess.run(["hdiutil", "detach", at, "-force"], stdout=subprocess.DEVNULL)
-
-
-          def start(version):
-              if WIN:
-                  subprocess.Popen(["cmd", "/c", os.path.join(INSIDE, f"{SLUG}.cmd")], cwd=INSIDE)
-              else:
-                  with open("start.log", "ab") as log:
-                      subprocess.Popen([os.path.join(INSIDE, "start.command")], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                       start_new_session=True)
-
-              def up():
-                  with open(RUNNING, encoding="utf-8") as fh:
-                      return json.load(fh)["version"] == version and ask("/")[0] == 200
-              until(up, 300, f"{version} answering")
-              say(True, f"{version} opens and its page answers")
-
-
-          def stop():
-              say(ask("/api/quit", post=True)[0] == 200, "Stop the dashboard is taken")
-
-              def ended():
-                  if os.path.exists(RUNNING):
-                      return False
-                  if WIN:                                   # a program still running holds its own file
-                      for name in ("python.exe", "pythonw.exe"):
-                          open(os.path.join(INSIDE, "python", name), "r+b").close()
-                  return True
-              until(ended, 60, "the program ended")
-
-
-          def mine():
-              """The person's own files, each with what it holds."""
-              return {p: hashlib.sha256(open(p, "rb").read()).hexdigest() for p in KEPT}
-
-
-          # ── what a person has: a client saved where they chose, and their own settings
-          KEPT = [os.path.join(HOME, "Documents", "Test Client.alm.json"), os.path.join(HOME, ".alm", "kept-by-the-check.json")]
-          for p in KEPT:
-              os.makedirs(os.path.dirname(p), exist_ok=True)
-              with open(p, "w", encoding="utf-8") as fh:
-                  json.dump({"kept": os.path.basename(p)}, fh)
-          held = mine()
-
-          # ── the last release, installed and running
-          if WIN:
-              say(setup(OLD) == 0, f"{BEFORE} installs")
-          else:
-              put(OLD)
-          say(installed() == [BEFORE], f"{BEFORE} is what is installed ({installed()})")
-          start(BEFORE)
-
-          # ── this one over it
-          if WIN:
-              code = setup(NEW)                             # refused while the program runs, before anything is deleted
-              say(code != 0, f"{VERSION} refuses to install over a running copy (exit {code})")
-              say(installed() == [BEFORE] and ask("/")[0] == 200, f"{BEFORE} is left whole and still answers")
-              stop()
-              ai = subprocess.Popen([os.path.join(INSIDE, "python", "python.exe"), "-c", "import time; time.sleep(600)"])   # as the AI connector runs
-              time.sleep(3)
-              code = setup(NEW)
-              say(code != 0 and installed() == [BEFORE], f"{VERSION} refuses while the folder's own Python runs, as an AI connected to it does (exit {code})")
-              ai.kill()
-              ai.wait()
-              say(setup(NEW) == 0, f"{VERSION} installs once nothing runs from its folder")
-          else:
-              put(NEW)                                      # a Mac lets it be replaced; the new start stops the old one
-          say(installed() == [VERSION], f"{VERSION} alone is installed ({installed()})")
-          start(VERSION)
-
-          # ── every page of it in real Safari (safari.py), where asked
-          if os.environ.get("SAFARI"):
-              say(subprocess.run([sys.executable, os.environ["SAFARI"], os.environ["PICTURES"]], timeout=3600).returncode == 0, "the walk in Safari")
-
-          # ── a client run in it, and the brief printed
-          code, said = ask("/api/client", CLIENT)
-          say(code == 202, f"a client runs ({code} {said[:300] if code != 202 else ''})")
-          run = until(lambda: (lambda r: r[0] == 200 and json.loads(r[1]))(ask("/api/run")), 1500, "the plan worked out")
-          say(run["release"] == VERSION, f"the plan says release {run['release']}")
-          from pypdf import PdfReader
-          CHROME = os.environ.get("CHROME") or next(p for p in (
-              r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome") if os.path.exists(p))
-          with open(RUNNING, encoding="utf-8") as fh:
-              port = json.load(fh)["port"]
-          ticket = json.loads(ask("/api/ticket", post=True)[1])["ticket"]            # good once, and never printed
-          done = subprocess.run([CHROME, "--headless=new", "--no-first-run", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
-                                 f"--user-data-dir={os.path.abspath('chrome-profile')}", "--virtual-time-budget=60000",
-                                 f"--print-to-pdf={os.path.abspath('brief.pdf')}", f"http://127.0.0.1:{port}/brief?key={ticket}"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300).returncode
-          say(done == 0 and os.path.exists("brief.pdf"), "the brief prints")
-          pdf = PdfReader("brief.pdf")
-          text = " ".join(" ".join(x.extract_text() for x in pdf.pages).split())
-          said = re.findall(r"release (\d+(?:\.\d+)+)", text, re.I)
-          say(CLIENT["name"] in text and said and set(said) == {VERSION}, f"the printed brief, {len(pdf.pages)} pages, says release {sorted(set(said))}")
-
-          # ── the libraries it carries, for the file published beside the release
-          py = os.path.join(INSIDE, "python", *(["python.exe"] if WIN else ["bin", "python3"]))
-          libs = subprocess.run([py, "-m", "pip", "list", "--format=freeze", "--disable-pip-version-check"], capture_output=True, text=True, check=True).stdout
-          with open(os.environ["LIBRARIES"], "w", encoding="utf-8", newline="\n") as fh:
-              fh.write(f"{os.path.basename(NEW)}\nPython {subprocess.run([py, '-V'], capture_output=True, text=True).stdout.split()[1]}\n{libs}\n")
-          say("numpy==" in libs, f"{len(libs.split())} libraries named")
-
-          # ── taken away, the person's own files left
-          stop()
-          if WIN:
-              subprocess.run([glob.glob(os.path.join(APP, "unins*.exe"))[0], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], check=True, timeout=300)
-              until(lambda: not os.path.exists(os.path.join(APP, "python")), 120, "the program gone")
-          else:
-              shutil.rmtree(APP)
-          say(mine() == held and os.path.isdir(os.path.join(HOME, ".alm")), "the saved client and the .alm folder are left as they were")
-          PY
 
       - name: The walk in Safari
         shell: bash
@@ -667,72 +406,54 @@ jobs:
           SAFARI
 
       - name: Safari takes automation
-        if: runner.os == 'macOS'
         run: |
           /usr/bin/safaridriver --version
           sudo /usr/bin/safaridriver --enable
+          pgrep -lx Safari || echo "Safari is not running"
 
-      - name: Install, update, open, print, take away
-        shell: bash
+      - name: What a canvas gives here
         run: |
-          tar -xzf "handover/$VERSION/installers.tar.gz"
-          export SLUG=$(python -c "import sys; sys.path.insert(0, 'installers'); import runtime; print(runtime.SLUG)")
-          python -m pip install -q pypdf==6.17.0
-          mkdir libraries pictures
-          for f in ${{ matrix.files }}; do
-            echo "== $f"
-            mkdir "run-$f"
-            safari=""; if [ "$f" = arm64.dmg ]; then safari="$PWD/safari.py"; fi
-            (cd "run-$f" && SAFARI="$safari" PICTURES="$PWD/../pictures" LIBRARIES="../libraries/$f.txt" python ../check.py ../last/*-"$f" ../dist/*-"$f")
-          done
+          cat > diag.py <<'DIAG'
+          import importlib.util, json, sys, time
+          s = importlib.util.spec_from_file_location("walk", "safari.py"); W = importlib.util.module_from_spec(s); s.loader.exec_module(W)
+          b = W.Browser()
+          b.call("POST", "/window/rect", {"width": 1440, "height": 900})
+          b.go("/health")
+          T = """var how = arguments[0], n = arguments[1], put = arguments[2], w = arguments[3], c = document.createElement('canvas'); c.width = w; c.height = 550; if (put) document.body.appendChild(c);
+            var g = c.getContext('2d', how), out = {}; if (!g) return 'no context';
+            for (var i = 0; i < n; i++) { var r = g.createLinearGradient(0, 100, 0, 400); r.addColorStop(0, '#5a7a2a'); r.addColorStop(1, 'rgb(180, 90, 50)'); g.fillStyle = r; g.fillRect(i * w / n, 100, Math.ceil(w / n), 300); }
+            var u = c.toDataURL(); out.url = u.slice(0, 22) + ' ' + u.length; try { out.mid = [].join.call(g.getImageData(w / 2, 250, 1, 1).data); } catch (e) { out.mid = String(e); } return out;"""
+          for how in (None, {"willReadFrequently": True}):
+              for n in (1, 50, 400, 1784, 3000):
+                  for put in (True, False):
+                      print("canvas", how, n, "gradients", "on the page" if put else "off it", json.dumps(b.js(T, how, n, put, 1784)), flush=True)
+          print("webgl", b.js("""var g = document.createElement('canvas').getContext('webgl'); if (!g) return 'none'; var e = g.getExtension('WEBGL_debug_renderer_info'); return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER);"""))
+          READ = """return [].map.call(document.querySelectorAll('canvas'), function (c) { var g = c.getContext('2d'), d = g.getImageData(0, 0, c.width, c.height).data, k = 0; for (var i = 3; i < d.length; i += 4) if (d[i]) k++;
+            return c.className + ' ' + c.width + 'x' + c.height + ' painted ' + (100 * k / (c.width * c.height)).toFixed(1) + '% ' + c.toDataURL().length; });"""
+          for where in ("https://almanacsoftware.pages.dev/demo/#maeve",):
+              try:
+                  b.call("POST", "/url", {"url": where})
+                  b.until("document.querySelector('.fan-grade')", 60, "the live demo's fan")
+                  time.sleep(4)
+                  b.shot("live demo before reading"); print("live 3.0.30", b.js(READ)); time.sleep(1); b.shot("live demo after reading")
+              except RuntimeError as exc:
+                  print("live", exc)
+          b.call("DELETE", ""); b.driver.terminate()
+          DIAG
 
-      # kept from a failed run too: made-up people only
+      - name: Walk
+        run: |
+          python -m pip install -q "$(ls handover/"$VERSION"/*_arm64.whl)"
+          mkdir -p pictures ~/.alm empty
+          key=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+          (cd empty && ALM_START_KEY="$key" python -m alm_py.ui_v2 --form --name Almanac --quit-button --port 8766 > ../server.log 2>&1 &)
+          printf '{"port": 8766, "key": "%s"}' "$key" > ~/.alm/running.json
+          for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8766/ && break; sleep 2; done
+          python diag.py "$PWD/pictures" || true
+          python safari.py "$PWD/pictures"
+
       - uses: actions/upload-artifact@v4
-        if: always() && runner.os == 'macOS'
+        if: always()
         with:
           name: pictures-safari
-          if-no-files-found: ignore
           path: pictures/*.png
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libraries-${{ matrix.system }}
-          if-no-files-found: error
-          path: libraries/*.txt
-
-  publish:
-    name: publish
-    needs: [installers, check]
-    if: (github.event_name == 'workflow_dispatch' && inputs.publish) || github.event.client_payload.publish == true
-    runs-on: ubuntu-22.04
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: build-inputs
-          path: handover
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: "[il][ni]*"
-          merge-multiple: true
-
-      - name: Publish the release
-        run: |
-          tar -xzf "handover/$VERSION/installers.tar.gz"
-          name=$(python3 -c "import sys; sys.path.insert(0, 'installers'); import runtime; print(runtime.NAME)")
-          cat dist/*.txt > "$name-${VERSION#v}-libraries.txt"
-          ls -la dist handover/$VERSION
-          gh release create "$VERSION" dist/*.exe dist/*.dmg handover/$VERSION/*.whl "$name-${VERSION#v}-libraries.txt" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "$name $VERSION" \
-            --notes "Windows: the file ending Setup.exe. Mac: arm64.dmg for Apple silicon, x86_64.dmg for Intel.
-          The install guide on the website takes you through it; everything works for 30 days without a licence.
-
-          The .whl files are the same program, to install with pip into a Python of your own."
-
-      - name: The handed-over builds are no longer needed
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/build-inputs"
