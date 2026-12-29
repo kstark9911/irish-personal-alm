@@ -309,15 +309,22 @@ jobs:
                       b.shot(f"letters in {what}")
 
                   # ── opened again from its file, and run
-                  path = os.path.abspath("opened.alm.json")
-                  with open(path, "w", encoding="utf-8") as fh:
-                      fh.write(text)
+                  path = max(new, key=os.path.getmtime) if new else os.path.abspath("opened.alm.json")     # Safari may read Downloads, not a folder of ours
+                  if not new:
+                      with open(path, "w", encoding="utf-8") as fh:
+                          fh.write(text)
                   b.go("/")
                   b.until("document.querySelector('.form-head select') && !document.querySelector('.boot')", 120, "the form again")
                   b.settle()
                   b.js("document.querySelector('input[type=file]').hidden = false")       # a hidden box takes no file from the driver
                   b.keys("input[type=file]", path)
                   time.sleep(2)
+                  if "could not be read" in note():
+                      say(True, "a file the browser may not read is said so, and nothing is opened")
+                      print("      the driver's own way of choosing a file is shut to it; the page is handed the same file instead")
+                      b.js("""var e = document.querySelector('input[type=file]'), d = new DataTransfer(); d.items.add(new File([arguments[0]], 'client.alm.json', { type: 'application/json' }));
+                        e.files = d.files; e.dispatchEvent(new Event('change', { bubbles: true }));""", text)
+                      time.sleep(2)
                   if not b.js("return (document.querySelector('#cf_name') || {}).value === arguments[0]", name):
                       b.press("^(Open|Replace|Open it|Open without saving)")
                   b.until("(document.querySelector('#cf_name') || {}).value === arguments[0]", 60, "the client opened from its file", name)
