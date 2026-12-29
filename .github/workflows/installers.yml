@@ -118,18 +118,10 @@ jobs:
           mkdir last && for f in ${{ matrix.files }}; do gh release download "$last" --repo "$GITHUB_REPOSITORY" --dir last --pattern "*-$f"; done
           ls -la last dist
 
-      - name: Safari takes automation
-        if: runner.os == 'macOS'
-        run: |
-          /usr/bin/safaridriver --version
-          sudo /usr/bin/safaridriver --enable
-
-      - name: Install, update, open, print, take away
+      # each script in a step of its own: GitHub takes no more than 21,000 characters in one that holds an expression
+      - name: The check
         shell: bash
         run: |
-          tar -xzf "handover/$VERSION/installers.tar.gz"
-          export SLUG=$(python -c "import sys; sys.path.insert(0, 'installers'); import runtime; print(runtime.SLUG)")
-          python -m pip install -q pypdf==6.17.0
           cat > check.py <<'PY'
           """The installers as a person meets them: the last release installed and running, this one put in its place, opened,
           a client run and the brief printed, then taken away with the person's own files left. Usage: check.py <old> <new>,
@@ -311,6 +303,10 @@ jobs:
               shutil.rmtree(APP)
           say(mine() == held and os.path.isdir(os.path.join(HOME, ".alm")), "the saved client and the .alm folder are left as they were")
           PY
+
+      - name: The walk in Safari
+        shell: bash
+        run: |
           cat > safari.py <<'SAFARI'
           """The installed copy in real Safari, by safaridriver's plain WebDriver calls: a made-up household run, saved, opened again
           from its file, every page and question read, the boxes refusing letters, the brief, the pack and the other pages. Usage:
@@ -630,6 +626,19 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           SAFARI
+
+      - name: Safari takes automation
+        if: runner.os == 'macOS'
+        run: |
+          /usr/bin/safaridriver --version
+          sudo /usr/bin/safaridriver --enable
+
+      - name: Install, update, open, print, take away
+        shell: bash
+        run: |
+          tar -xzf "handover/$VERSION/installers.tar.gz"
+          export SLUG=$(python -c "import sys; sys.path.insert(0, 'installers'); import runtime; print(runtime.SLUG)")
+          python -m pip install -q pypdf==6.17.0
           mkdir libraries pictures
           for f in ${{ matrix.files }}; do
             echo "== $f"
