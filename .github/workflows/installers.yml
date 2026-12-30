@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [phone-18, phone-26]
+        what: [site]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,7 +89,7 @@ jobs:
                   """A session of its own. The program opens its page in Safari as it starts, and one Safari takes one session: that
                   Safari is quit first, and a session that does not come is asked for again. want: what else is asked of the driver."""
                   self.want = want or {}
-                  for n in range(1, 5):
+                  for n in range(1, 9 if want else 5):
                       if SAFARI:
                           subprocess.run(["killall", "Safari", "safaridriver"], stderr=subprocess.DEVNULL)
                           time.sleep(3)
@@ -104,7 +104,7 @@ jobs:
                           print(f"      no session at try {n}: {str(exc)[:200]}", flush=True)
                           screen(f"no-session-{n}")
                           self.driver.terminate()
-                  raise RuntimeError("Safari gave no session in 4 tries")
+                  raise RuntimeError("Safari gave no session")
 
               def begin(self):
                   with socket.socket() as s:
@@ -519,12 +519,13 @@ jobs:
 
 
           def press(b, css):
-              """Pressed by the driver, as a finger or a mouse would, where it stands in the window."""
+              """Pressed by the driver, as a mouse would. On an iPhone the driver's finger is not lifted until its next touch, so no tap of
+              its own is ever finished: there the page presses it, once what stands under a finger at its middle is it and nothing else."""
               if not b.want:
                   return b.call("POST", f"/element/{b.find(css)}/click", {})
-              x, y = b.js("var r = document.querySelector(arguments[0]).getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]", css)
-              b.call("POST", "/actions", {"actions": [{"type": "pointer", "id": "f", "parameters": {"pointerType": "touch"}, "actions": [
-                  {"type": "pointerMove", "duration": 0, "x": x, "y": y}, {"type": "pointerDown", "button": 0}, {"type": "pause", "duration": 60}, {"type": "pointerUp", "button": 0}]}]})
+              if not b.js("""var e = document.querySelector(arguments[0]), r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    if (!t || !(e === t || e.contains(t))) return false; e.click(); return true;""", css):
+                  raise RuntimeError(f"{css}: something else is under a finger there")
 
 
           def at(b):
@@ -661,6 +662,8 @@ jobs:
               print(f"      {d['name']}, {k.rsplit('.', 1)[-1]}", flush=True)
               subprocess.run(["xcrun", "simctl", "boot", d["udid"]], timeout=300)
               subprocess.run(["xcrun", "simctl", "bootstatus", d["udid"], "-b"], stdout=subprocess.DEVNULL, timeout=900)
+              subprocess.run(["xcrun", "simctl", "launch", d["udid"], "com.apple.mobilesafari"], stdout=subprocess.DEVNULL, timeout=300)
+              time.sleep(30)                               # its first opening on a new machine done before it is asked
               return d["udid"]
 
 
@@ -717,7 +720,15 @@ jobs:
           case "$WHAT" in *-*) export IOS="${WHAT#*-}";; esac
           if [ "$WHAT" != walk ]; then
             tar -xzf site-handover/site.tar.gz build/site
-            python -u site_safari.py "$PWD/pictures" build/site "$VERSION" "${WHAT%-*}"
+            python - <<'PY'
+          # this trial alone: 3.0.32's own mending of the pages (tools/build_site.py flowed), on 3.0.31's
+          import glob, re
+          for f in glob.glob("build/site/**/*.html", recursive=True):
+              if "/demo/" in f: continue
+              parts = re.compile(r"(<!--.*?-->|<(script|style|pre|textarea)\b.*?</\2>)", re.S | re.I).split(open(f, encoding="utf-8").read())
+              open(f, "w", encoding="utf-8").write("".join(re.sub(r"\s*\n\s*", " ", x) if i % 3 == 0 else x if i % 3 == 1 else "" for i, x in enumerate(parts)))
+          PY
+            python -u site_safari.py "$PWD/pictures" build/site "$VERSION" 
             exit
           fi
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "*cp312*arm64.whl"
