@@ -122,6 +122,44 @@ jobs:
           path: wheelhouse/*.whl
           if-no-files-found: error
 
+      # ON THIS BRANCH ONLY: the wheel just built against the released one, every figure and the speed (tools/compare_wheels.py of
+      # the commit built). The log shows the comparison's own lines alone; the rest stays on the runner.
+      - name: Compare with the released wheel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+          PYTHONUTF8: "1"
+        run: |
+          case "$ARCH" in AMD64) end=win_amd64;; arm64) end="macosx_*_arm64";; *) end="macosx_*_x86_64";; esac
+          mkdir released && gh release download v3.0.31 --repo "$GITHUB_REPOSITORY" --dir released --pattern "*-$end.whl"
+          py=python
+          if [ "$ARCH" = x86_64 ]; then py="arch -x86_64 /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12"; fi
+          $py -c "import platform, subprocess, sys; print('Python', platform.python_version(), platform.machine(), subprocess.run([sys.executable, '-c', 'import platform; print(platform.machine())'], capture_output=True, text=True).stdout.strip())"
+          code=0; $py src/tools/compare_wheels.py released/*.whl wheelhouse/*.whl --keep kept > compare.log 2>&1 || code=$?
+          grep -E "^(macOS|Windows|before:|after:|FIGURES:|SPEED|PASS|FAIL|  the largest gap| *(deirdre|tomas|laoise|maeve|in all): | *[0-9]+ reference and)" compare.log | cut -c1-240 || true
+          echo "lines kept back: $(wc -l < compare.log), exit $code"
+          # what each wheel makes of the reference households here, to set beside Linux's
+          $py - <<'PY'
+          import glob, os, subprocess, sys
+          sys.path.insert(0, "src/tools")
+          from compare_wheels import FAR, python_of
+          home = os.path.abspath("kept/home")
+          env = dict(os.environ, HOME=home, USERPROFILE=home, LOCALAPPDATA=home, XDG_DATA_HOME=home, ALM_LICENCE=os.path.join(home, "licence.json"))
+          os.makedirs("figures", exist_ok=True)
+          for tag in ("before", "after"):
+              r = subprocess.run([python_of(os.path.abspath(f"kept/{tag}")), "-c", FAR, os.path.abspath(f"figures/{tag}.npz")], cwd="kept/kit", env=env, capture_output=True, text=True)
+              print(tag, "figures kept" if r.returncode == 0 else "no figures: " + r.stderr.strip().split("\n")[-1][:200])
+          PY
+          exit $code
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: figures-${{ matrix.os }}-${{ matrix.arch }}
+          path: figures/*.npz
+          if-no-files-found: warn
+
   hand-over:
     name: hand over to the installers
     needs: wheels
