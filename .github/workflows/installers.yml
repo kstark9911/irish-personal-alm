@@ -320,9 +320,7 @@ jobs:
           os.makedirs(SHOTS, exist_ok=True)
           os.makedirs(DOWNLOADS, exist_ok=True)
           failed, shots = 0, 0
-          with open(os.path.join(HOME, ".alm", "running.json"), encoding="utf-8") as fh:
-              ON = json.load(fh)
-          BASE = f"http://127.0.0.1:{ON['port']}"
+          ON, BASE = {}, ""                                 # the running copy's port and key, and its address: main's to read
 
 
           def say(ok, what):
@@ -343,10 +341,11 @@ jobs:
 
 
           class Browser:
-              def __init__(self):
+              def __init__(self, want=None):
                   """A session of its own. The program opens its page in Safari as it starts, and one Safari takes one session: that
-                  Safari is quit first, and a session that does not come is asked for again."""
-                  for n in range(1, 5):
+                  Safari is quit first, and a session that does not come is asked for again. want: what else is asked of the driver."""
+                  self.want = want or {}
+                  for n in range(1, 9 if want else 5):
                       if SAFARI:
                           subprocess.run(["killall", "Safari", "safaridriver"], stderr=subprocess.DEVNULL)
                           time.sleep(3)
@@ -361,7 +360,7 @@ jobs:
                           print(f"      no session at try {n}: {str(exc)[:200]}", flush=True)
                           screen(f"no-session-{n}")
                           self.driver.terminate()
-                  raise RuntimeError("Safari gave no session in 4 tries")
+                  raise RuntimeError("Safari gave no session")
 
               def begin(self):
                   with socket.socket() as s:
@@ -369,7 +368,7 @@ jobs:
                       port = s.getsockname()[1]
                   if SAFARI:
                       self.driver = subprocess.Popen(["safaridriver", "-p", str(port)])
-                      want = {"browserName": "safari"}
+                      want = {"browserName": "safari", **self.want}
                   else:
                       self.driver = subprocess.Popen(["WebKitWebDriver", f"--port={port}"], stderr=subprocess.DEVNULL)
                       want = {"webkitgtk:browserOptions": {"binary": os.environ["WEBKITGTK"], "args": ["--automation"]}}
@@ -470,6 +469,34 @@ jobs:
           return { bad: out, charts: charts, words: (document.body.innerText || '').trim().length };"""
 
 
+          # in the page: the gap drawn between every two words of a line, against a space of that line's own font (tools/e2e/words_apart.js)
+          WORDS = r"""  var breaks = [], narrow = [], gaps = 0, space = {}, scale = {}, w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), t, all = [];
+            while ((t = w.nextNode())) all.push(t);
+            all.forEach(function (t) {
+              var e = t.parentElement, s = t.data; if (!e || !/\S/.test(s) || e.closest("script, style, svg, textarea, select, noscript")) return;
+              var c = getComputedStyle(e); if (/pre|break-spaces/.test(c.whiteSpace)) return;
+              if (/\n/.test(s)) breaks.push(s.replace(/\s*\n\s*/g, "⏎").trim().slice(0, 60));
+              if (!e.getClientRects().length || c.visibility === "hidden") return;
+              // a line's words by the space of the line's own font, letters set apart as the line sets them
+              var key = [c.fontStyle, c.fontWeight, c.fontSize, c.fontFamily, c.letterSpacing].join("|");
+              if (!(key in space)) { var p = document.createElement("span"); p.style.cssText = "position:absolute;visibility:hidden;white-space:pre;font:" + [c.fontStyle, c.fontWeight, c.fontSize + "/1", c.fontFamily].join(" ") + ";letter-spacing:" + c.letterSpacing;
+                p.textContent = "n n"; document.body.appendChild(p); var a = p.getBoundingClientRect().width; p.textContent = "nn"; space[key] = a - p.getBoundingClientRect().width; p.remove(); }
+              for (var x = e, k = 1; x; x = x.parentElement) { var m = /matrix\(([\d.]+)/.exec(getComputedStyle(x).transform); if (m) k *= +m[1]; }   // a card drawn a little small as it waits
+              var re = /\s+/g, g; while ((g = re.exec(s))) { if (!g.index || g.index + g[0].length >= s.length) continue; var r = document.createRange();
+                r.setStart(t, g.index - 1); r.setEnd(t, g.index); var l = r.getBoundingClientRect(); r.setStart(t, g.index + g[0].length); r.setEnd(t, g.index + g[0].length + 1); var n = r.getBoundingClientRect();
+                if (!l.width || !n.width || Math.abs(l.top - n.top) > 2) continue; gaps++;
+                // Safari gives a letter's box in whole pixels, up to one wider at either side, and a comma draws the next word in a little
+                if (n.left - l.right < Math.min(space[key] * k * 0.55, space[key] * k - 2.4)) narrow.push(s.slice(Math.max(0, g.index - 14), g.index + g[0].length + 12).replace(/\s+/g, " ") + " (" + (n.left - l.right).toFixed(1) + " of " + (space[key] * k).toFixed(1) + "px)"); }
+            });
+            return { breaks: breaks, narrow: narrow, gaps: gaps };"""
+
+
+          def spaced(b, name):
+              r = b.js(WORDS)
+              say(r["gaps"] > 20 and not r["narrow"] and not r["breaks"], f"{name}: {r['gaps']} gaps between words, {len(r['narrow'])} run together, {len(r['breaks'])} line breaks drawn"
+                  + (f"; {' | '.join((r['narrow'] + r['breaks'])[:6])}" if r["narrow"] or r["breaks"] else ""))
+
+
           def look(b, name):
               r = b.js(LOOK)
               b.shot(name)
@@ -506,6 +533,10 @@ jobs:
 
 
           def main():
+              global ON, BASE
+              with open(os.path.join(HOME, ".alm", "running.json"), encoding="utf-8") as fh:
+                  ON = json.load(fh)
+              BASE = f"http://127.0.0.1:{ON['port']}"
               try:
                   b = Browser()
               except RuntimeError as exc:
@@ -654,6 +685,7 @@ jobs:
                       b.until(ready, 900, name)
                       b.settle()
                       look(b, name)
+                      spaced(b, name)
                       if name == "the brief":
                           for n in range(2, 9):                # the rest of it, a screen at a time
                               if b.js("var y = scrollY; scrollBy({ top: innerHeight - 90, behavior: 'instant' }); return scrollY === y"):
@@ -683,6 +715,225 @@ jobs:
               sys.exit(main())
           SAFARI
 
+      - name: The walk of the site in Safari
+        shell: bash
+        run: |
+          cat > site_safari.py <<'SAFARI'
+          """The built site in real Safari, before it is published: every page, the front page a screen at a time, the menus and the
+          demo, in a laptop's window and on a phone. Usage: site_safari.py <folder for the pictures> <the built site> <version> [laptop|phone]"""
+          import functools, http.server, json, os, re, socketserver, subprocess, sys, threading, time
+          import safari as S
+          from safari import look, say, spaced
+
+          SITE, VERSION = os.path.abspath(sys.argv[2]), sys.argv[3].lstrip("v")
+          missing = []
+          # what goes wrong from the page's first moment on, for LOOK to read
+          FIRST = b"""<script>window.__bad = []; addEventListener('error', function (e) { if (e.message) __bad.push('page error: ' + e.message); });
+          addEventListener('unhandledrejection', function (e) { __bad.push('page error: ' + e.reason); });</script>"""
+
+
+          class Server(http.server.ThreadingHTTPServer):
+              def server_bind(self):
+                  """No name looked up: a Mac asks leave for that in a dialog over everything."""
+                  socketserver.TCPServer.server_bind(self)
+                  self.server_name, self.server_port = self.server_address[:2]
+
+
+          class Site(http.server.SimpleHTTPRequestHandler):
+              """The site as its host serves it: /models is models.html, a step counted is answered with nothing."""
+              def log_message(self, *a):
+                  pass
+
+              def translate_path(self, path):
+                  at = super().translate_path(path)
+                  return at + ".html" if not path.split("?")[0].endswith("/") and os.path.isfile(at + ".html") else at
+
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("content-length") or 0))
+                  self.send_response(204)
+                  self.end_headers()
+
+              def do_GET(self):
+                  at = self.translate_path(self.path)
+                  at = os.path.join(at, "index.html") if os.path.isdir(at) and self.path.split("?")[0].endswith("/") else at
+                  if os.path.isfile(at) and at.endswith(".html"):
+                      with open(at, "rb") as fh:
+                          page = re.sub(rb"(<head[^>]*>)", lambda m: m[1] + FIRST, fh.read(), count=1)
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/html; charset=utf-8")
+                      self.send_header("Content-Length", str(len(page)))
+                      self.end_headers()
+                      self.wfile.write(page)
+                      return
+                  if not os.path.exists(at) and "apple-touch-icon" not in self.path and "favicon" not in self.path:
+                      missing.append(self.path)
+                  super().do_GET()
+
+
+          def press(b, css):
+              """Pressed by the driver, as a mouse would. On an iPhone the driver's finger is not lifted until its next touch, so no tap of
+              its own is ever finished: there the page presses it, once what stands under a finger at its middle is it and nothing else."""
+              if not b.want:
+                  return b.call("POST", f"/element/{b.find(css)}/click", {})
+              if not b.js("""var e = document.querySelector(arguments[0]), r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    if (!t || !(e === t || e.contains(t))) return false; e.click(); return true;""", css):
+                  raise RuntimeError(f"{css}: something else is under a finger there")
+
+
+          def at(b):
+              return b.js("return location.pathname.replace(/\\.html$/, '') + location.hash")
+
+
+          def down(b, name=None):
+              """To the page's foot, a screen at a time, each one's picture kept where it is named; then every picture has come."""
+              b.js("scrollTo({ top: 0, behavior: 'instant' })")
+              for n in range(1, 40):
+                  time.sleep(.35)
+                  if name:
+                      b.settle(6)
+                      b.shot(f"{name}, screen {n}")
+                  if b.js("var y = scrollY; scrollBy({ top: innerHeight - 90, behavior: 'instant' }); return y + innerHeight >= document.documentElement.scrollHeight - 4"):
+                      break
+              bad = "[].filter.call(document.images, function (e) { return e.getClientRects().length && !(e.complete && e.naturalWidth); })"
+              try:
+                  b.until(f"!{bad}.length", 20, "the pictures")
+              except RuntimeError:
+                  say(False, f"{at(b)}: pictures that never came: {b.js(f'return {bad}.map(function (e) {{ return e.currentSrc || e.src; }})')}")
+              wide = b.js("return [document.documentElement.scrollWidth, innerWidth]")
+              say(wide[0] <= wide[1] + 1, f"{at(b)}: {wide[0]} wide in a window of {wide[1]}")
+
+
+          def pages():
+              return sorted("/" + os.path.relpath(os.path.join(d, f), SITE)[:-5].replace("index", "") for d, _, fs in os.walk(SITE) for f in fs
+                            if f.endswith(".html") and f != "404.html" and os.path.relpath(d, SITE).split(os.sep)[0] != "demo")
+
+
+          def arrives(b, name, href, press_it):
+              press_it()
+              want = href.replace(".html", "")
+              try:
+                  b.until("location.pathname.replace(/\\.html$/, '') + location.hash === arguments[0] && document.readyState === 'complete'", 40, "", want)
+                  b.settle(8)
+                  r = b.js("""var h = location.hash.length > 1 && document.getElementById(location.hash.slice(1)), r = h ? h.getBoundingClientRect() : null;
+                    return [document.body.innerText.trim().length, r ? r.top < innerHeight && r.bottom > 0 : true, (window.__bad || []).slice()]""")
+                  say(r[0] > 40 and r[1] and not r[2], f"{name} goes to {want}" + ("" if r[1] else ", but its section is not in the window") + (f"; {r[2][:2]}" if r[2] else ""))
+              except RuntimeError as exc:
+                  say(False, f"{name}: at {at(b)}, not {want} {exc}")
+
+
+          def walk(b, kind):
+              on = f"{kind}: "
+              print(f"      {b.what}; a window of {b.js('return [innerWidth, innerHeight, devicePixelRatio]')}")
+              for u in pages():
+                  b.go(u)
+                  b.settle(8)
+                  name = on + ("the front page" if u == "/" else u)
+                  if u != "/":
+                      b.js("document.querySelectorAll('details').forEach(function (d) { d.open = true; })")
+                  down(b, name if u == "/" else None)
+                  if u == "/":
+                      b.js("document.querySelectorAll('details').forEach(function (d) { d.open = true; })")
+                      b.settle(8)
+                  b.js("scrollTo({ top: 0, behavior: 'instant' })")
+                  time.sleep(.3)
+                  look(b, name)
+                  spaced(b, name)
+              b.go("/")
+              b.settle(8)
+              tog = b.js("var t = document.querySelector('.menu-tog'); return !!(t && t.getClientRects().length)")
+              say(tog == (kind == "phone"), f"{on}the sections are {'behind one button' if tog else 'on the bar'}")
+              row = ".site-menu li:nth-child(%d) a" if tog else "header nav a[data-n='%d']"
+              mark = "[].filter.call(document.querySelectorAll('header nav a'), function (a) { return a.getClientRects().length; }).forEach(function (a, i) { a.dataset.n = i + 1; });"
+              if tog:
+                  rows = b.js("return [].map.call(document.querySelectorAll('.site-menu li a'), function (a) { return [a.innerText || a.textContent, a.getAttribute('href')]; })")
+                  open_, shown = "return !document.querySelector('.site-menu').hidden", 0
+                  for n in range(20):
+                      press(b, ".menu-tog")
+                      shown += b.js(open_) and b.js("""return [].every.call(document.querySelectorAll('.site-menu li'), function (e) { var r = e.getBoundingClientRect();
+                        return r.height > 40 && r.top >= 0 && r.bottom <= innerHeight; })""")
+                      if not n:
+                          b.settle(5)
+                          b.shot(on + "the menu open")
+                      press(b, ".menu-tog")
+                      shown -= b.js(open_)
+                  say(shown == 20, f"{on}the menu opened with every row in the window, and shut, {shown} times of 20")
+                  press(b, ".menu-tog")
+                  for _ in range(4):
+                      b.js("scrollBy({ top: 40, behavior: 'instant' })")
+                      time.sleep(.2)
+                  say(not b.js(open_), f"{on}a scroll shuts the menu")
+              else:
+                  b.js(mark)
+                  rows = b.js("return [].map.call(document.querySelectorAll('header nav a[data-n]'), function (a) { return [a.innerText, a.getAttribute('href')]; })")
+              say(len(rows) >= 5, f"{on}{len(rows)} links in the menu")
+              for i, (words, href) in enumerate(rows, 1):
+                  b.go("/")
+                  b.settle(8)
+                  if tog:
+                      press(b, ".menu-tog")
+                      time.sleep(.4)
+                  else:
+                      b.js(mark)
+                  arrives(b, f"{on}{re.sub(r'[^A-Za-z ]', '', words).strip()}", href if href.startswith("/") else "/" + href, lambda: press(b, row % i))
+              b.go("/demo/#maeve")
+              b.until("document.querySelector('.pg-fig') && !document.querySelector('.boot, #boot-static')", 180, "the demo")
+              b.settle()
+              look(b, on + "the demo")
+
+
+          def iphone():
+              """An iPhone of this Mac's own, started: its id, or nothing."""
+              got = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "available", "-j"], capture_output=True, text=True, timeout=300).stdout)["devices"]
+              print("      iPhones here: " + ", ".join(sorted(k.rsplit(".", 1)[-1] for k, ds in got.items() if any("iPhone" in d["name"] for d in ds))))
+              phones = [(k, d) for k, ds in got.items() if "iOS-" + os.environ.get("IOS", "") in k for d in ds if re.fullmatch(r"iPhone \d+", d["name"])]
+              if not phones:
+                  return None
+              k, d = max(phones, key=lambda x: ([int(n) for n in re.findall(r"\d+", x[0].rsplit(".", 1)[-1])], x[1]["name"]))
+              print(f"      {d['name']}, {k.rsplit('.', 1)[-1]}", flush=True)
+              subprocess.run(["xcrun", "simctl", "boot", d["udid"]], timeout=300)
+              subprocess.run(["xcrun", "simctl", "bootstatus", d["udid"], "-b"], stdout=subprocess.DEVNULL, timeout=900)
+              subprocess.run(["xcrun", "simctl", "launch", d["udid"], "com.apple.mobilesafari"], stdout=subprocess.DEVNULL, timeout=300)
+              time.sleep(30)                               # its first opening on a new machine done before it is asked
+              return d["udid"]
+
+
+          def main():
+              server = Server(("127.0.0.1", 0), functools.partial(Site, directory=SITE))
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              S.BASE = f"http://127.0.0.1:{server.server_port}"
+              with open(os.path.join(SITE, "download.html"), encoding="utf-8") as fh:
+                  say(f"/v{VERSION}/" in fh.read(), f"the site handed over is {VERSION}'s")
+              for kind in sys.argv[4:] or ["laptop", "phone"]:
+                  b = None
+                  try:
+                      want = {}
+                      if kind == "phone" and S.SAFARI:
+                          want = {"platformName": "iOS", "safari:useSimulator": True, "safari:deviceUDID": iphone()}
+                      b = S.Browser(want)
+                      if kind == "laptop":
+                          b.call("POST", "/window/rect", {"width": 1440, "height": 900})
+                      elif not S.SAFARI:
+                          b.call("POST", "/window/rect", {"width": 390, "height": 844})
+                      walk(b, kind)
+                  except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                      say(False, f"{kind}: {exc}")
+                      S.screen(f"{kind}-stopped")
+                  finally:
+                      if b:
+                          try:
+                              b.call("DELETE", "")
+                          except (RuntimeError, OSError):
+                              pass
+                          b.driver.terminate()
+              say(not missing, f"nothing asked of the site is missing {sorted(set(missing))[:5] if missing else ''}")
+              print(f"{S.shots} pictures; {S.failed} failed")
+              return 1 if S.failed else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          SAFARI
+
       - name: Safari takes automation
         if: runner.os == 'macOS'
         run: |
@@ -703,13 +954,28 @@ jobs:
             (cd "run-$f" && SAFARI="$safari" PICTURES="$PWD/../pictures" LIBRARIES="../libraries/$f.txt" python ../check.py ../last/*-"$f" ../dist/*-"$f")
           done
 
+      # the site as it will be published: the branch site-build has to hold this version's before the check is started
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        with:
+          ref: site-build
+          path: site-handover
+          persist-credentials: false
+
+      - name: The site on a laptop and a phone
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          tar -xzf site-handover/site.tar.gz build/site
+          python -u site_safari.py "$PWD/pictures/site" build/site "$VERSION"
+
       # kept from a failed run too: made-up people only
       - uses: actions/upload-artifact@v4
         if: always() && runner.os == 'macOS'
         with:
           name: pictures-safari
           if-no-files-found: ignore
-          path: pictures/*.png
+          path: pictures/**/*.png
 
       - uses: actions/upload-artifact@v4
         with:
