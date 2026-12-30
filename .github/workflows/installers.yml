@@ -634,6 +634,13 @@ jobs:
                   say(True, "the plan's own figures are back")
                   b.js("var x = document.querySelector('.tp-x'); if (x) x.click()")
                   b.settle()
+                  b.call("POST", "/window/rect", {"width": 1280, "height": 720})
+                  b.settle()
+                  foot = b.js("""var x = 0; document.querySelectorAll('.rail *').forEach(function (e) { if (e.getClientRects().length && e.textContent.trim()) x = Math.max(x, e.getBoundingClientRect().bottom); }); return [Math.round(x), innerHeight];""")
+                  look(b, "a small laptop's window")
+                  print(f"      the menu's foot ends at {foot[0]} of {foot[1]}")
+                  b.call("POST", "/window/rect", {"width": 1440, "height": 900})
+                  b.settle()
                   b.js("document.querySelector('.rail-tools').click()")
                   b.settle()
                   look(b, "Tools")
@@ -647,6 +654,11 @@ jobs:
                       b.until(ready, 900, name)
                       b.settle()
                       look(b, name)
+                      if name == "the brief":
+                          for n in range(2, 9):                # the rest of it, a screen at a time
+                              if b.js("var y = scrollY; scrollBy({ top: innerHeight - 90, behavior: 'instant' }); return scrollY === y"):
+                                  break
+                              b.shot(f"the brief, screen {n}")
                       if name in ("the brief", "the pack"):
                           b.press("^Print")
                           time.sleep(1)
