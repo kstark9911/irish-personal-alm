@@ -229,8 +229,8 @@ jobs:
               var re = /\s+/g, g; while ((g = re.exec(s))) { if (!g.index || g.index + g[0].length >= s.length) continue; var r = document.createRange();
                 r.setStart(t, g.index - 1); r.setEnd(t, g.index); var l = r.getBoundingClientRect(); r.setStart(t, g.index + g[0].length); r.setEnd(t, g.index + g[0].length + 1); var n = r.getBoundingClientRect();
                 if (!l.width || !n.width || Math.abs(l.top - n.top) > 2) continue; gaps++;
-                // a pixel's rounding at either side allowed
-                if (n.left - l.right < Math.min(space[key] * k * 0.55, space[key] * k - 1.1)) narrow.push(s.slice(Math.max(0, g.index - 14), g.index + g[0].length + 12).replace(/\s+/g, " ") + " (" + (n.left - l.right).toFixed(1) + " of " + (space[key] * k).toFixed(1) + "px)"); }
+                // Safari gives a letter's box in whole pixels, up to one wider at either side
+                if (n.left - l.right < Math.min(space[key] * k * 0.55, space[key] * k - 2.05)) narrow.push(s.slice(Math.max(0, g.index - 14), g.index + g[0].length + 12).replace(/\s+/g, " ") + " (" + (n.left - l.right).toFixed(1) + " of " + (space[key] * k).toFixed(1) + "px)"); }
             });
             return { breaks: breaks, narrow: narrow, gaps: gaps };"""
 
@@ -469,7 +469,7 @@ jobs:
           cat > site_safari.py <<'SAFARI'
           """The built site in real Safari, before it is published: every page, the front page a screen at a time, the menus and the
           demo, in a laptop's window and on a phone. Usage: site_safari.py <folder for the pictures> <the built site> <version> [laptop|phone]"""
-          import functools, http.server, json, os, re, subprocess, sys, threading, time
+          import functools, http.server, json, os, re, socketserver, subprocess, sys, threading, time
           import safari as S
           from safari import look, say, spaced
 
@@ -478,6 +478,13 @@ jobs:
           # what goes wrong from the page's first moment on, for LOOK to read
           FIRST = b"""<script>window.__bad = []; addEventListener('error', function (e) { if (e.message) __bad.push('page error: ' + e.message); });
           addEventListener('unhandledrejection', function (e) { __bad.push('page error: ' + e.reason); });</script>"""
+
+
+          class Server(http.server.ThreadingHTTPServer):
+              def server_bind(self):
+                  """No name looked up: a Mac asks leave for that in a dialog over everything."""
+                  socketserver.TCPServer.server_bind(self)
+                  self.server_name, self.server_port = self.server_address[:2]
 
 
           class Site(http.server.SimpleHTTPRequestHandler):
@@ -513,7 +520,11 @@ jobs:
 
           def press(b, css):
               """Pressed by the driver, as a finger or a mouse would, where it stands in the window."""
-              b.call("POST", f"/element/{b.find(css)}/click", {})
+              if not b.want:
+                  return b.call("POST", f"/element/{b.find(css)}/click", {})
+              x, y = b.js("var r = document.querySelector(arguments[0]).getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]", css)
+              b.call("POST", "/actions", {"actions": [{"type": "pointer", "id": "f", "parameters": {"pointerType": "touch"}, "actions": [
+                  {"type": "pointerMove", "duration": 0, "x": x, "y": y}, {"type": "pointerDown", "button": 0}, {"type": "pause", "duration": 60}, {"type": "pointerUp", "button": 0}]}]})
 
 
           def at(b):
@@ -528,7 +539,7 @@ jobs:
                   if name:
                       b.settle(6)
                       b.shot(f"{name}, screen {n}")
-                  if b.js("var y = scrollY; scrollBy({ top: innerHeight - 90, behavior: 'instant' }); return scrollY <= y + 2"):
+                  if b.js("var y = scrollY; scrollBy({ top: innerHeight - 90, behavior: 'instant' }); return y + innerHeight >= document.documentElement.scrollHeight - 4"):
                       break
               bad = "[].filter.call(document.images, function (e) { return e.getClientRects().length && !(e.complete && e.naturalWidth); })"
               try:
@@ -557,8 +568,30 @@ jobs:
                   say(False, f"{name}: at {at(b)}, not {want} {exc}")
 
 
+          def diag(b):
+              el = lambda css: b.call("POST", f"/element/{b.find(css)}/click", {})
+              for how, fn in (("the driver's click", el), ("a touch", lambda css: press(b, css)), ("the page's own", lambda css: b.js("document.querySelector(arguments[0]).click()", css))):
+                  for css in (".menu-tog", "details summary"):
+                      b.go("/")
+                      b.settle(8)
+                      b.js("""var e = document.querySelector(arguments[0]); if (e.tagName === 'SUMMARY') e.scrollIntoView({block: 'center', behavior: 'instant'});
+                        window.__ev = []; ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'scroll'].forEach(function (k) {
+                        document.addEventListener(k, function (v) { __ev.push(k + '@' + Math.round(performance.now()) + ' ' + ((v.target.className && String(v.target.className).slice(0, 14)) || v.target.nodeName) + ' ' + Math.round(v.clientX || 0) + ',' + Math.round(v.clientY || 0)); }, true); });""", css)
+                      time.sleep(.5)
+                      try:
+                          fn(css)
+                      except (RuntimeError, OSError) as exc:
+                          print("      DIAG error", str(exc)[:200])
+                      for wait in (.1, 1.5):
+                          time.sleep(wait)
+                          r = b.js("""var m = document.querySelector('.site-menu'), q = document.querySelector(arguments[0]).getBoundingClientRect(); return [!m.hidden, document.querySelector('details').open, Math.round(q.left) + ',' + Math.round(q.top) + ' ' + Math.round(q.width) + 'x' + Math.round(q.height), innerWidth, innerHeight, window.__ev.splice(0)]""", css)
+                          print(f"      DIAG {how} on {css}: menu open {r[0]}, details open {r[1]}, box {r[2]}, window {r[3]}x{r[4]}, events {r[5]}", flush=True)
+                      b.shot(f"diag {how} {css}")
+
+
           def walk(b, kind):
               on = f"{kind}: "
+              if kind == 'phone': diag(b)
               print(f"      {b.what}; a window of {b.js('return [innerWidth, innerHeight, devicePixelRatio]')}")
               for u in pages():
                   b.go(u)
@@ -631,7 +664,7 @@ jobs:
 
 
           def main():
-              server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Site, directory=SITE))
+              server = Server(("127.0.0.1", 0), functools.partial(Site, directory=SITE))
               threading.Thread(target=server.serve_forever, daemon=True).start()
               S.BASE = f"http://127.0.0.1:{server.server_port}"
               with open(os.path.join(SITE, "download.html"), encoding="utf-8") as fh:
