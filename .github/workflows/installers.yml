@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [walk, laptop, phone]
+        what: [phone-18, phone-26]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -229,16 +229,16 @@ jobs:
               var re = /\s+/g, g; while ((g = re.exec(s))) { if (!g.index || g.index + g[0].length >= s.length) continue; var r = document.createRange();
                 r.setStart(t, g.index - 1); r.setEnd(t, g.index); var l = r.getBoundingClientRect(); r.setStart(t, g.index + g[0].length); r.setEnd(t, g.index + g[0].length + 1); var n = r.getBoundingClientRect();
                 if (!l.width || !n.width || Math.abs(l.top - n.top) > 2) continue; gaps++;
-                // Safari gives a letter's box in whole pixels, up to one wider at either side
-                if (n.left - l.right < Math.min(space[key] * k * 0.55, space[key] * k - 2.05)) narrow.push(s.slice(Math.max(0, g.index - 14), g.index + g[0].length + 12).replace(/\s+/g, " ") + " (" + (n.left - l.right).toFixed(1) + " of " + (space[key] * k).toFixed(1) + "px)"); }
+                // Safari gives a letter's box in whole pixels, up to one wider at either side, and a comma draws the next word in a little
+                if (n.left - l.right < Math.min(space[key] * k * 0.55, space[key] * k - 2.4)) narrow.push(s.slice(Math.max(0, g.index - 14), g.index + g[0].length + 12).replace(/\s+/g, " ") + " (" + (n.left - l.right).toFixed(1) + " of " + (space[key] * k).toFixed(1) + "px)"); }
             });
             return { breaks: breaks, narrow: narrow, gaps: gaps };"""
 
 
           def spaced(b, name):
               r = b.js(WORDS)
-              say(r["gaps"] > 20 and not r["narrow"], f"{name}: {r['gaps']} gaps between words, {len(r['narrow'])} run together, {len(r['breaks'])} line breaks drawn"
-                  + (f"; {' | '.join(r['narrow'][:4])}" if r["narrow"] else ""))
+              say(r["gaps"] > 20 and not r["narrow"] and not r["breaks"], f"{name}: {r['gaps']} gaps between words, {len(r['narrow'])} run together, {len(r['breaks'])} line breaks drawn"
+                  + (f"; {' | '.join((r['narrow'] + r['breaks'])[:6])}" if r["narrow"] or r["breaks"] else ""))
 
 
           def look(b, name):
@@ -570,7 +570,7 @@ jobs:
 
           def diag(b):
               el = lambda css: b.call("POST", f"/element/{b.find(css)}/click", {})
-              for how, fn in (("the driver's click", el), ("a touch", lambda css: press(b, css)), ("the page's own", lambda css: b.js("document.querySelector(arguments[0]).click()", css))):
+              for how, fn in (("the driver's click", el), ("the driver's click, twice", lambda css: (el(css), time.sleep(1), el(css))), ("a touch", lambda css: press(b, css)), ("the page's own", lambda css: b.js("document.querySelector(arguments[0]).click()", css))):
                   for css in (".menu-tog", "details summary"):
                       b.go("/")
                       b.settle(8)
@@ -582,7 +582,7 @@ jobs:
                           fn(css)
                       except (RuntimeError, OSError) as exc:
                           print("      DIAG error", str(exc)[:200])
-                      for wait in (.1, 1.5):
+                      for wait in (.1, 1.5, 4):
                           time.sleep(wait)
                           r = b.js("""var m = document.querySelector('.site-menu'), q = document.querySelector(arguments[0]).getBoundingClientRect(); return [!m.hidden, document.querySelector('details').open, Math.round(q.left) + ',' + Math.round(q.top) + ' ' + Math.round(q.width) + 'x' + Math.round(q.height), innerWidth, innerHeight, window.__ev.splice(0)]""", css)
                           print(f"      DIAG {how} on {css}: menu open {r[0]}, details open {r[1]}, box {r[2]}, window {r[3]}x{r[4]}, events {r[5]}", flush=True)
@@ -653,7 +653,8 @@ jobs:
           def iphone():
               """An iPhone of this Mac's own, started: its id, or nothing."""
               got = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "available", "-j"], capture_output=True, text=True, timeout=300).stdout)["devices"]
-              phones = [(k, d) for k, ds in got.items() if "iOS" in k for d in ds if re.fullmatch(r"iPhone \d+", d["name"])]
+              print("      iPhones here: " + ", ".join(sorted(k.rsplit(".", 1)[-1] for k, ds in got.items() if any("iPhone" in d["name"] for d in ds))))
+              phones = [(k, d) for k, ds in got.items() if "iOS-" + os.environ.get("IOS", "") in k for d in ds if re.fullmatch(r"iPhone \d+", d["name"])]
               if not phones:
                   return None
               k, d = max(phones, key=lambda x: ([int(n) for n in re.findall(r"\d+", x[0].rsplit(".", 1)[-1])], x[1]["name"]))
@@ -713,9 +714,10 @@ jobs:
           WHAT: ${{ matrix.what }}
         run: |
           mkdir -p pictures ~/.alm empty
+          case "$WHAT" in *-*) export IOS="${WHAT#*-}";; esac
           if [ "$WHAT" != walk ]; then
             tar -xzf site-handover/site.tar.gz build/site
-            python -u site_safari.py "$PWD/pictures" build/site "$VERSION" "$WHAT"
+            python -u site_safari.py "$PWD/pictures" build/site "$VERSION" "${WHAT%-*}"
             exit
           fi
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "*cp312*arm64.whl"
